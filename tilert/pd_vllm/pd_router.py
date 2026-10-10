@@ -189,6 +189,37 @@ def _json_or_none(response) -> dict | None:
         return None
 
 
+# Client fields that must not survive into the prefill request, which is
+# forwarded verbatim apart from the fields we set: stream_options contradicts
+# the stream=False we force (vLLM rejects the pair with a 400 during body
+# parsing), and max_completion_tokens takes precedence over max_tokens, so it
+# would override our max_tokens=1. Streaming clients send both.
+_PREFILL_DROP_FIELDS = ("stream_options", "max_completion_tokens")
+
+
+def build_prefill_body(path: str, body: dict, node: DecodeNode) -> dict:
+    """The vLLM request that prefills only and hands the KV state to ``node``.
+
+    Lives outside ``build_app`` so the rewrite can be exercised without a
+    router process, a vLLM instance or a decode node.
+    """
+    prefill_body = dict(body)
+    prefill_body["max_tokens"] = 1
+    prefill_body["stream"] = False
+    for field in _PREFILL_DROP_FIELDS:
+        prefill_body.pop(field, None)
+    if path.endswith("chat/completions"):
+        prefill_body["logprobs"] = True
+        prefill_body["top_logprobs"] = 1
+    else:
+        prefill_body["logprobs"] = 1
+    prefill_body["kv_transfer_params"] = {
+        "tilert_host": node.host,
+        "tilert_ctrl_port": node.ctrl_port,
+    }
+    return prefill_body
+
+
 class RouterCtx:
 
     def __init__(
@@ -271,6 +302,10 @@ def build_app(ctx: RouterCtx) -> FastAPI:
     def pool_status():
         return {"nodes": [{"host": n.host, "busy": n.busy} for n in pool.nodes]}
 
+    # ── shared prefill step ──────────────────────────────────────────────
+    def _prefill(path, body, node):
+        prefill_body = build_prefill_body(path, body, node)
+        r = requests.post(f"{ctx.vllm_url}{path}", json=prefill_body, timeout=600)
     def _prefill(path, body, node, logprobs_req=None):
         prefill_body = build_prefill_body(path, body, node, logprobs_req, ctx.gen_defaults)
         r = requests.post(f"{ctx.vllm_url}{path}", json=prefill_body, timeout=_HTTP_TIMEOUT_S)
@@ -284,6 +319,10 @@ def build_app(ctx: RouterCtx) -> FastAPI:
         return r.json()
 
     def _sampling_of(body):
+        return {k: body[k] for k in ("temperature", "top_p", "top_k", "ignore_eos") if k in body}
+
+    def _max_tokens_of(body):
+        return int(body.get("max_tokens") or body.get("max_completion_tokens") or 256)
         forwarded = (
             "temperature",
             "top_p",
@@ -627,6 +666,52 @@ def build_app(ctx: RouterCtx) -> FastAPI:
         chunk_id = prefill["id"]
         model = prefill.get("model")
         prompt_tokens = (prefill.get("usage") or {}).get("prompt_tokens")
+        parser = ctx.parser(_thinking_enabled(body))
+
+        def _chunk(delta: dict, finish=None, usage=None) -> str:
+            payload = {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }
+            if usage is not None:
+                payload["usage"] = usage
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        def _usage_chunk(usage: dict) -> str:
+            payload = {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [],
+                "usage": usage,
+            }
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        def _event_delta(ev: dict) -> dict:
+            if ev["kind"] == "reasoning":
+                return {"reasoning_content": ev["text"]}
+            if ev["kind"] == "content":
+                return {"content": ev["text"]}
+            return {
+                "tool_calls": [
+                    {
+                        "index": ev["index"],
+                        "id": ev["id"],
+                        "type": "function",
+                        "function": {"name": ev["name"], "arguments": ev["arguments"]},
+                    }
+                ]
+            }
+
+        def _fire_cancel():
+            try:
+                requests.post(f"{node.http_base}/pd/cancel", json={"rid": rid}, timeout=5)
+            except Exception:
+                logger.warning("cancel POST failed for %s", rid)
         parser = ctx.parser(req.thinking)
         created = int(time.time())
         _chunk = functools.partial(sse_chunk, chunk_id=chunk_id, model=model, created=created)
@@ -687,6 +772,21 @@ def build_app(ctx: RouterCtx) -> FastAPI:
                     finish_reason = "stop"
                 if client_gone:
                     logger.info("client gone mid-stream for %s", rid)
+                    return  # finally fires the cancel
+                if sess is not None:
+                    for ev in sess.finish():
+                        if ev["kind"] == "tool":
+                            saw_tool = True
+                        yield _chunk(_event_delta(ev))
+                if saw_tool:
+                    finish_reason = "tool_calls"
+                yield _chunk({}, finish=finish_reason)
+                yield _usage_chunk(
+                    {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": n_tokens,
+                        "total_tokens": (prompt_tokens or 0) + n_tokens,
+                    }
                     return
                 for _c in out.flush_held():
                     yield _c

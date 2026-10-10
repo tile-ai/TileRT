@@ -12,6 +12,10 @@
 #
 #   pip install -r requirements.txt
 #
+# The recommended path remains the prebuilt Docker image (see README).
+torch==2.11.0
+transformers>=4.46.3
+tokenizers>=0.20.3
 # The recommended path remains the prebuilt Docker images (see README).
 torch>=2.11,<2.13
 transformers>=4.46.3

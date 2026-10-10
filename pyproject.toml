@@ -15,6 +15,13 @@ classifiers = [
 ]
 
 dependencies = [
+    # Pinned to the exact ABI the v0.1.5 wheel was built against. ``torch`` must
+    # come from PyTorch's cu130 index (``--index-url
+    # https://download.pytorch.org/whl/cu130``); installing from PyPI yields a
+    # CUDA build that does not match the cu130-linked tilert binary.
+    "torch==2.11.0",
+    "transformers>=4.46.3",
+    "tokenizers>=0.20.3",
     # The v0.1.6 wheel carries backends for two torch ABIs, hence the range:
     # the CUDA backends (DeepSeek-V3.2, GLM-5) need ``torch==2.11.0+cu130``
     # from PyTorch's cu130 index (``--index-url
