@@ -38,6 +38,7 @@ pd = [
     "httpx",
     "requests",
     "pydantic",
+    "prometheus_client",
 ]
 dev = [
     "pytest>=7.0.0",

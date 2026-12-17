@@ -11,7 +11,8 @@ import time
 
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel
 
 from tilert.pd_vllm.capabilities import (
@@ -25,6 +26,17 @@ from tilert.pd_vllm.receive_server import ReceiveServer
 logger = logging.getLogger("pd_vllm.decode_server")
 _ABANDON_DRAIN_S = 30.0
 _CANCELLED = object()
+_RUNNING = Gauge("tilert:num_requests_running", "Requests being decoded.")
+_REQUESTS = Counter("tilert:request_success", "Decoded requests.", ["finished_reason"])
+_PROMPT_TOKENS = Counter("tilert:prompt_tokens", "Prompt tokens received as KV.")
+_GENERATION_TOKENS = Counter("tilert:generation_tokens", "Generated tokens.")
+_SPEC_VERIFY_CALLS = Counter("tilert:spec_verify_calls", "MTP verify steps.")
+_STAGE_SECONDS = Histogram(
+    "tilert:per_stage_req_latency_seconds",
+    "Request time per stage.",
+    ["stage"],
+    buckets=(0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30, 100, 300),
+)
 
 
 class LogprobsUnavailable(Exception):
@@ -50,10 +62,15 @@ def build_app(server: ReceiveServer, engine) -> FastAPI:
     app = FastAPI()
     lock = threading.Lock()
     state = {"current_rid": None}
+    _RUNNING.set_function(lock.locked)
 
     @app.get("/health")
     def health():
         return {"status": "ok"}
+
+    @app.get("/metrics")
+    def metrics():
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/capabilities")
     def capabilities():
@@ -124,6 +141,12 @@ def build_app(server: ReceiveServer, engine) -> FastAPI:
             _cleanup()
 
     def _log_reqstat(body, req, n_tokens, timing):
+        _REQUESTS.labels(timing.get("finish_reason", "stop")).inc()
+        _PROMPT_TOKENS.inc(req.seq_len)
+        _GENERATION_TOKENS.inc(n_tokens)
+        _SPEC_VERIFY_CALLS.inc(timing.get("mtp_verify_calls", 0))
+        for stage in ("wire_wait", "convert", "inject", "decode"):
+            _STAGE_SECONDS.labels(stage).observe(timing[stage] / 1000)
         logger.info(
             "REQSTAT rid=%s seq=%d completion=%d %s",
             body.rid,

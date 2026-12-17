@@ -363,7 +363,7 @@ TileRT can run as the **decode engine behind a vLLM prefill**, integrated throug
 
 - Convert the model weights for TileRT decode (see [Step 2](#step-2-shard-weights-with-weight_converter)).
 - On the **prefill** node, a vLLM build with V1 disaggregation and support for the GLM-5/5.1 / DeepSeek-V3.2 (DSA) model and the `fp8_ds_mla` KV-cache dtype. Install `tilert` in the same environment so the connector plugin is importable.
-- On the **decode** and **router** hosts, install `tilert` with the `pd` extra: `pip install "tilert[pd]==0.1.6.post2"` pulls in FastAPI, Uvicorn, HTTPX, Requests and Pydantic.
+- On the **decode** and **router** hosts, install `tilert` with the `pd` extra: `pip install "tilert[pd]==0.1.6.post2"` pulls in FastAPI, Uvicorn, HTTPX, Requests, Pydantic and prometheus_client. The decode server exports Prometheus metrics at `/metrics`.
 - **The KV-cache dtype must match on both ends.** These examples use fp8: `--kv-cache-dtype fp8_ds_mla` on the vLLM prefill and `--kv-cache-dtype fp8` on the TileRT decode (a mismatch is rejected at the connector handshake).
 - The examples use the **NIXL** transfer engine. On multi-NIC hosts, pin NIXL to the RDMA NICs via `UCX_NET_DEVICES` (otherwise UCX may pick the wrong interface). Mooncake is also supported (`--transport mooncake` on the decode, `"tilert_transport": "mooncake"` on the prefill).
 
